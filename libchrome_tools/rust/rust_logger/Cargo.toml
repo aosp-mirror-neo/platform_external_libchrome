@@ -1,0 +1,12 @@
+[package]
+name = "rust_logger"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "../../../base/logging/rust_logger/lib.rs"
+
+[dependencies]
+chromium = { path = "../chromium" }
+cxx = "1.0"
+log = { version = "0.4", features = ["release_max_level_info"] }

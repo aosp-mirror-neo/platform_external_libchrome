@@ -495,7 +495,11 @@ action("cxx_libheader") {
 
 serde_json_lenient_dir = "third_party/rust/serde_json_lenient/v0_2"
 
-libchrome_rust_cxx_sources = [ "${serde_json_lenient_dir}/wrapper/lib.rs" ]
+libchrome_rust_cxx_sources = [
+  "${serde_json_lenient_dir}/wrapper/lib.rs",
+  "base/logging/rust_logger/print_rust_log.rs",
+  "libchrome_tools/rust/rust_logger_cpp_api.rs",
+]
 
 # Fail `gn gen` if an uprev brings in Chromium's README.chromium for a
 # serde_json_lenient version other than the one pinned in the wrapper's
@@ -517,6 +521,23 @@ exec_script(
     [
       "${serde_json_lenient_dir}/README.chromium",
       "libchrome_tools/rust/serde_json_lenient_wrapper/Cargo.toml",
+    ])
+
+# Upstream Chromium generates base/logging/rust_logger/rust_logger.h with Crubit
+# (cpp_api_from_rust). libchrome declares the same C++ API with cxx instead.
+write_file(
+    "${root_gen_dir}/libchrome/base/logging/rust_logger/rust_logger.h",
+    [
+      "// Copyright 2026 The ChromiumOS Authors",
+      "// Use of this source code is governed by a BSD-style license that can be",
+      "// found in the LICENSE file.",
+      "",
+      "#ifndef BASE_LOGGING_RUST_LOGGER_RUST_LOGGER_H_",
+      "#define BASE_LOGGING_RUST_LOGGER_RUST_LOGGER_H_",
+      "",
+      "#include \"libchrome_tools/rust/rust_logger_cpp_api.rs.h\"",
+      "",
+      "#endif  // BASE_LOGGING_RUST_LOGGER_RUST_LOGGER_H_",
     ])
 
 cxxbridge_header("libchrome_rust_bridge_headers") {
@@ -654,6 +675,7 @@ libbase_sublibs = [
       "base/lazy_instance_helpers.cc",
       "base/location.cc",
       "base/logging.cc",
+      "base/logging/rust_logger/print_rust_log_ffi.cc",
       "base/logging_chromeos.cc",
       "base/memory/aligned_memory.cc",
       "base/memory/page_size_posix.cc",

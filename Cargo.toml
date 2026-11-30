@@ -9,4 +9,6 @@ path = "libchrome_tools/rust/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
+cxx = "1.0"
+rust_logger = { path = "libchrome_tools/rust/rust_logger" }
 serde_json_lenient_wrapper = { path = "libchrome_tools/rust/serde_json_lenient_wrapper" }

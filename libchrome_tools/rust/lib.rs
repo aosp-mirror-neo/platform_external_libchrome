@@ -3,3 +3,5 @@
 // found in the LICENSE file.
 
 extern crate serde_json_lenient_wrapper;
+
+mod rust_logger_cpp_api;
