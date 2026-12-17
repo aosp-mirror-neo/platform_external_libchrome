@@ -96,7 +96,9 @@
 
 #if BUILDFLAG(IS_ANDROID)
 #include "base/android/background_thread_pool_field_trial.h"
+#include "base/android/library_loader/library_loader_hooks.h"
 #include "base/system/sys_info.h"
+#include "partition_alloc/partition_alloc.h"
 #endif
 
 #if BUILDFLAG(IS_IOS)
@@ -244,11 +246,6 @@ MemoryReclaimerSupport::~MemoryReclaimerSupport() = default;
 MemoryReclaimerSupport::MemoryReclaimerSupport() = default;
 
 void MemoryReclaimerSupport::Start(scoped_refptr<TaskRunner> task_runner) {
-  if (!base::FeatureList::IsEnabled(
-          base::features::kPartitionAllocMemoryReclaimer)) {
-    return;
-  }
-
   // Can be called several times.
   if (has_pending_task_) {
     return;
@@ -297,11 +294,6 @@ void MemoryReclaimerSupport::Run() {
 
 // static
 TimeDelta MemoryReclaimerSupport::GetInterval() {
-  TimeDelta delay = features::kPartitionAllocMemoryReclaimerInterval.Get();
-  if (delay.is_positive()) {
-    return delay;
-  }
-
   return Microseconds(::partition_alloc::MemoryReclaimer::Instance()
                           ->GetRecommendedReclaimIntervalInMicroseconds());
 }
@@ -1289,6 +1281,28 @@ void PartitionAllocSupport::ReconfigureAfterFeatureListInit(
 #endif  // PA_BUILDFLAG(USE_ASAN_BACKUP_REF_PTR_V2)
 #endif  // PA_BUILDFLAG(USE_ASAN_BACKUP_REF_PTR)
 
+#if BUILDFLAG(IS_ANDROID)
+  // Bionic's TLS_SLOT_APP is a process-wide resource. A WebView host process
+  // belongs to the embedding app, whose other native code may use the slot
+  // (the Go runtime does); only opt in for process types Chrome owns, and guard
+  // behind a feature flag as a killswitch in case external native code loaded
+  // in Chrome-owned processes claims the slot.
+  switch (base::android::GetLibraryProcessType()) {
+    case base::android::PROCESS_BROWSER:
+    case base::android::PROCESS_CHILD:
+    case base::android::PROCESS_WEBVIEW_CHILD:
+    case base::android::PROCESS_WEBVIEW_NONEMBEDDED:
+      if (base::FeatureList::IsEnabled(
+              base::features::kPartitionAllocAndroidFastTls)) {
+        partition_alloc::EnableAndroidFastTls();
+      }
+      break;
+    case base::android::PROCESS_WEBVIEW:
+    case base::android::PROCESS_UNINITIALIZED:
+      break;
+  }
+#endif  // BUILDFLAG(IS_ANDROID)
+
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
   auto bucket_distribution = allocator_shim::BucketDistribution::kNeutral;
   // No specified type means we are in the browser.
@@ -1624,8 +1638,7 @@ void PartitionAllocSupport::OnForegrounded() {
 #if PA_CONFIG(THREAD_CACHE_SUPPORTED)
   ::partition_alloc::ThreadCache::SetLargestCachedSize(largest_cached_size_);
 #endif  // PA_CONFIG(THREAD_CACHE_SUPPORTED)
-  if (base::FeatureList::IsEnabled(
-          features::kPartitionAllocAdjustSizeWhenInForeground)) {
+  if (features::ShouldAdjustPartitionAllocSizeWhenInForeground()) {
     int16_t size = static_cast<int16_t>(
         features::kPartitionAllocForegroundEmptySlotSpanRingSize.Get());
     for (size_t partition_index = 0;
@@ -1670,8 +1683,7 @@ void PartitionAllocSupport::OnBackgrounded() {
       base::Seconds(10));
 
 #endif  // PA_CONFIG(THREAD_CACHE_SUPPORTED)
-  if (base::FeatureList::IsEnabled(
-          features::kPartitionAllocAdjustSizeWhenInForeground)) {
+  if (features::ShouldAdjustPartitionAllocSizeWhenInForeground()) {
     int16_t size = static_cast<int16_t>(
         features::kPartitionAllocBackgroundEmptySlotSpanRingSize.Get());
     for (size_t partition_index = 0;

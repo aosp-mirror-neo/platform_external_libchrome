@@ -7,6 +7,7 @@ edition = "2024"
 path = "../../../third_party/rust/serde_json_lenient/v0_2/wrapper/lib.rs"
 
 [dependencies]
+chromium = { path = "../chromium" }
 cxx = "1.0"
 serde = "1.0"
 serde_json_lenient = { version = "=0.2.4", features = ["float_roundtrip", "unbounded_depth"] }

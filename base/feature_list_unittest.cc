@@ -10,6 +10,8 @@
 #include <array>
 #include <atomic>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <ostream>
 #include <set>
 #include <string>
@@ -21,7 +23,9 @@
 #include "base/feature_list_internal.h"
 #include "base/feature_visitor.h"
 #include "base/format_macros.h"
+#include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/functional/function_ref.h"
 #include "base/memory/read_only_shared_memory_region.h"
 #include "base/metrics/field_trial.h"
 #include "base/metrics/field_trial_param_associator.h"
@@ -32,9 +36,12 @@
 #include "base/strings/strcat.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
+#include "base/test/bind.h"
+#include "base/test/gtest_util.h"
 #include "base/test/metrics/histogram_tester.h"
 #include "base/test/mock_entropy_provider.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/threading/simple_thread.h"
 #include "base/types/pass_key.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -50,6 +57,16 @@ class RuntimeMutableFeaturesHandlerBase {
   static PassKey CreatePassKeyForTesting() { return PassKey(); }
 };
 }  // namespace metrics
+
+// Surrogate for `variations::ChildProcessFieldTrialSyncer` to generate PassKeys
+// in `base_unittests` without violating layering.
+namespace variations {
+class ChildProcessFieldTrialSyncer {
+ public:
+  using PassKey = base::PassKey<ChildProcessFieldTrialSyncer>;
+  static PassKey CreatePassKeyForTesting() { return PassKey(); }
+};
+}  // namespace variations
 
 namespace base {
 
@@ -576,6 +593,10 @@ TEST_F(FeatureListTest, InitFromCommandLineWithFeatureParams) {
     EXPECT_TRUE(FeatureList::IsEnabled(kFeature));
     EXPECT_TRUE(
         FieldTrialList::IsTrialActive(test_case.expected_field_trial_created));
+    FieldTrial* trial =
+        FieldTrialList::Find(test_case.expected_field_trial_created);
+    ASSERT_TRUE(trial);
+    EXPECT_EQ(FieldTrial::OverrideType::kCommandLine, trial->override_type());
     std::map<std::string, std::string> actual_params;
     EXPECT_TRUE(GetFieldTrialParamsByFeature(kFeature, &actual_params));
     EXPECT_EQ(test_case.expected_feature_params, actual_params);
@@ -1345,9 +1366,12 @@ TEST_F(FeatureListTest, ParseFeatureString_WithIllegalFeatures) {
   }
 }
 
+#if defined(GTEST_HAS_DEATH_TEST)
+using FeatureListDeathTest = FeatureListTest;
+#endif
+
 #if BUILDFLAG(ENABLE_BANNED_BASE_FEATURE_PREFIX) && \
     defined(GTEST_HAS_DEATH_TEST)
-using FeatureListDeathTest = FeatureListTest;
 TEST_F(FeatureListDeathTest, DiesWithBadFeatureName) {
   // TODO(dcheng): Add a nocompile version of this test. In general, people
   // should not be constructing features at runtime anyway but just in case...
@@ -2603,7 +2627,12 @@ TEST_F(FeatureListTest, GetFeaturesAssociatedWithTrial) {
   feature_list->RegisterFieldTrialOverride(
       "Feature2", FeatureList::OVERRIDE_DISABLE_FEATURE, trial_a);
 
-  // Enable runtime mutability for some other features.
+  // Enable runtime mutability for multiple features (registered out of
+  // alphabetical order so multi-element `sorted_unique` construction is
+  // exercised on the runtime-override path).
+  feature_list->EnableRuntimeMutability(kRuntimeMutableFeature3Args,
+                                        /*pre_mutation_callback=*/{},
+                                        /*post_mutation_callback=*/{});
   feature_list->EnableRuntimeMutability(kRuntimeMutableFeature,
                                         /*pre_mutation_callback=*/{},
                                         /*post_mutation_callback=*/{});
@@ -2634,26 +2663,29 @@ TEST_F(FeatureListTest, GetFeaturesAssociatedWithTrial) {
           ->GetFeaturesAssociatedWithTrial(FeatureList::ControllingTrialInfo{
               .trial_name = "TrialA", .is_runtime_override = true})
           .empty());
-  // Update runtime feature to trial 'TrialB'.
+  // Update both runtime features to trial 'TrialB'.
   override_info_b = std::make_unique<base::RuntimeFieldTrialInfo>(
       "TrialB", "GroupB", base::FieldTrialParams(), nullptr);
-  auto update_b =
-      FeatureList::GetInstance()
-          ->PrepareRuntimeMutableFeatureStateUpdateForTesting(
-              pass_key(), override_info_b.get(), kRuntimeMutableFeature.name,
-              FeatureList::OVERRIDE_DISABLE_FEATURE);
-  ASSERT_TRUE(update_b.has_value());
-  update_b->RunPreMutationCallback();
-  update_b->UpdateState();
-  update_b->RunPostMutationCallback();
+  for (const char* feature_name :
+       {kRuntimeMutableFeature3Args.name, kRuntimeMutableFeature.name}) {
+    auto update_b = FeatureList::GetInstance()
+                        ->PrepareRuntimeMutableFeatureStateUpdateForTesting(
+                            pass_key(), override_info_b.get(), feature_name,
+                            FeatureList::OVERRIDE_DISABLE_FEATURE);
+    ASSERT_TRUE(update_b.has_value());
+    update_b->RunPreMutationCallback();
+    update_b->UpdateState();
+    update_b->RunPostMutationCallback();
+  }
 
   // Test runtime field trial overrides.
   base::flat_set<std::string> features_b =
       active_feature_list->GetFeaturesAssociatedWithTrial(
           FeatureList::ControllingTrialInfo{.trial_name = "TrialB",
                                             .is_runtime_override = true});
-  EXPECT_EQ(1u, features_b.size());
+  EXPECT_EQ(2u, features_b.size());
   EXPECT_TRUE(features_b.contains(kRuntimeMutableFeature.name));
+  EXPECT_TRUE(features_b.contains(kRuntimeMutableFeature3Args.name));
 
   // Check returns empty for regular query when they are runtime trials.
   EXPECT_TRUE(
@@ -2975,6 +3007,263 @@ TEST_F(FeatureListTest,
       },
       "");
 }
+
+TEST_F(FeatureListDeathTest, RuntimeMutableOffSequenceAccessCheckFails) {
+  class RunCallbackThread final : public SimpleThread {
+   public:
+    explicit RunCallbackThread(OnceClosure callback)
+        : SimpleThread("RunCallbackThread"), callback_(std::move(callback)) {}
+
+   private:
+    void Run() override { std::move(callback_).Run(); }
+    OnceClosure callback_;
+  };
+  auto run_on_background_thread = [](OnceClosure callback) {
+    RunCallbackThread thread(std::move(callback));
+    thread.Start();
+    thread.Join();
+  };
+
+  auto override_info = std::make_unique<base::RuntimeFieldTrialInfo>(
+      "TrialA", "GroupA", base::FieldTrialParams(), nullptr);
+  test::ScopedFeatureList scoped_feature_list;
+  {
+    auto feature_list = std::make_unique<FeatureList>();
+    feature_list->EnableRuntimeMutability(kRuntimeMutableFeature,
+                                          /*pre_mutation_callback=*/{},
+                                          /*post_mutation_callback=*/{});
+    scoped_feature_list.InitWithFeatureList(std::move(feature_list));
+  }
+
+  // Querying a runtime-mutable feature off the main sequence must CHECK fail
+  // even in release builds.
+  EXPECT_CHECK_DEATH_WITH(
+      {
+        run_on_background_thread(BindLambdaForTesting(
+            [] { (void)FeatureList::IsEnabled(kRuntimeMutableFeature); }));
+      },
+      "CalledOnValidSequence");
+
+  // Preparing or applying a runtime-mutable update off the main sequence must
+  // CHECK fail across all update stages.
+  EXPECT_CHECK_DEATH_WITH(
+      {
+        run_on_background_thread(BindLambdaForTesting([&] {
+          (void)FeatureList::GetInstance()
+              ->PrepareRuntimeMutableFeatureStateUpdateForTesting(
+                  pass_key(), override_info.get(), kRuntimeMutableFeature.name,
+                  FeatureList::OVERRIDE_DISABLE_FEATURE);
+        }));
+      },
+      "CalledOnValidSequence");
+
+  EXPECT_CHECK_DEATH_WITH(
+      {
+        std::optional<FeatureList::RuntimeMutableFeatureUpdate> update =
+            FeatureList::GetInstance()
+                ->PrepareRuntimeMutableFeatureStateUpdateForTesting(
+                    pass_key(), override_info.get(),
+                    kRuntimeMutableFeature.name,
+                    FeatureList::OVERRIDE_DISABLE_FEATURE);
+        ASSERT_TRUE(update.has_value());
+        run_on_background_thread(
+            BindLambdaForTesting([&] { update->RunPreMutationCallback(); }));
+        // Complete remaining stages so `~RuntimeMutableFeatureUpdate()` does
+        // not mask a missing sequence CHECK on builds without CHECK streams.
+        update->UpdateState();
+        update->RunPostMutationCallback();
+      },
+      "CalledOnValidSequence");
+
+  EXPECT_CHECK_DEATH_WITH(
+      {
+        std::optional<FeatureList::RuntimeMutableFeatureUpdate> update =
+            FeatureList::GetInstance()
+                ->PrepareRuntimeMutableFeatureStateUpdateForTesting(
+                    pass_key(), override_info.get(),
+                    kRuntimeMutableFeature.name,
+                    FeatureList::OVERRIDE_DISABLE_FEATURE);
+        ASSERT_TRUE(update.has_value());
+        update->RunPreMutationCallback();
+        run_on_background_thread(
+            BindLambdaForTesting([&] { update->UpdateState(); }));
+        // Complete remaining stage so `~RuntimeMutableFeatureUpdate()` does not
+        // mask a missing sequence CHECK on builds without CHECK streams.
+        update->RunPostMutationCallback();
+      },
+      "CalledOnValidSequence");
+
+  EXPECT_CHECK_DEATH_WITH(
+      {
+        std::optional<FeatureList::RuntimeMutableFeatureUpdate> update =
+            FeatureList::GetInstance()
+                ->PrepareRuntimeMutableFeatureStateUpdateForTesting(
+                    pass_key(), override_info.get(),
+                    kRuntimeMutableFeature.name,
+                    FeatureList::OVERRIDE_DISABLE_FEATURE);
+        ASSERT_TRUE(update.has_value());
+        update->RunPreMutationCallback();
+        update->UpdateState();
+        run_on_background_thread(
+            BindLambdaForTesting([&] { update->RunPostMutationCallback(); }));
+      },
+      "CalledOnValidSequence");
+
+  // Querying runtime-mutable metadata off the main sequence must CHECK fail.
+  EXPECT_CHECK_DEATH_WITH(
+      {
+        run_on_background_thread(BindLambdaForTesting([] {
+          (void)FeatureList::GetInstance()
+              ->GetAssociatedRuntimeFieldTrialOverrideInfoByFeatureName(
+                  kRuntimeMutableFeature.name);
+        }));
+      },
+      "CalledOnValidSequence");
+}
 #endif  // defined(GTEST_HAS_DEATH_TEST)
+
+TEST_F(FeatureListTest, ForEachRuntimeMutableFeatureOverrideAndTestHelper) {
+  auto override_info = std::make_unique<base::RuntimeFieldTrialInfo>(
+      "TrialIter", "GroupIter", base::FieldTrialParams(), nullptr);
+  test::ScopedFeatureList scoped_feature_list;
+  {
+    auto feature_list = std::make_unique<FeatureList>();
+    feature_list->EnableRuntimeMutability(kRuntimeMutableFeature,
+                                          /*pre_mutation_callback=*/{},
+                                          /*post_mutation_callback=*/{});
+    scoped_feature_list.InitWithFeatureList(std::move(feature_list));
+  }
+
+  int visited = 0;
+  FeatureList::GetInstance()->ForEachRuntimeMutableFeatureOverride(
+      [&](std::string_view, const RuntimeFieldTrialInfo&,
+          FeatureList::OverrideState) { ++visited; });
+  EXPECT_EQ(0, visited);
+
+  test::ScopedFeatureList::UpdateRuntimeMutableFeatureStateForTesting(
+      override_info.get(), kRuntimeMutableFeature.name,
+      FeatureList::OVERRIDE_DISABLE_FEATURE);
+
+  std::string seen_feature;
+  std::string seen_trial;
+  FeatureList::OverrideState seen_state = FeatureList::OVERRIDE_USE_DEFAULT;
+  FeatureList::GetInstance()->ForEachRuntimeMutableFeatureOverride(
+      [&](std::string_view feature_name, const RuntimeFieldTrialInfo& info,
+          FeatureList::OverrideState state) {
+        ++visited;
+        seen_feature = std::string(feature_name);
+        seen_trial = info.trial_name();
+        seen_state = state;
+      });
+  EXPECT_EQ(1, visited);
+  EXPECT_EQ(kRuntimeMutableFeature.name, seen_feature);
+  EXPECT_EQ("TrialIter", seen_trial);
+  EXPECT_EQ(FeatureList::OVERRIDE_DISABLE_FEATURE, seen_state);
+}
+
+TEST_F(FeatureListTest,
+       PrepareRuntimeMutableFeatureStateUpdate_ChildProcessOverload) {
+  auto override_info_1 = std::make_unique<base::RuntimeFieldTrialInfo>(
+      "ChildTrial1", "Group1", base::FieldTrialParams(), nullptr);
+  auto override_info_2 = std::make_unique<base::RuntimeFieldTrialInfo>(
+      "ChildTrial2", "Group2", base::FieldTrialParams(), nullptr);
+
+  int pre_callbacks = 0;
+  int post_callbacks = 0;
+  test::ScopedFeatureList scoped_feature_list;
+  {
+    auto feature_list = std::make_unique<FeatureList>();
+    feature_list->InitFromCommandLine(kFeatureOffByDefaultName, "");
+    feature_list->EnableRuntimeMutability(
+        kRuntimeMutableFeature,
+        base::BindRepeating(
+            [](int* count, std::reference_wrapper<const Feature> /*feature*/,
+               std::string_view /*trial_name*/, std::string_view /*group_name*/,
+               bool /*old_is_enabled*/,
+               bool /*new_is_enabled*/) { ++(*count); },
+            base::Unretained(&pre_callbacks)),
+        base::BindRepeating(
+            [](int* count, std::reference_wrapper<const Feature> /*feature*/,
+               std::string_view /*trial_name*/, std::string_view /*group_name*/,
+               bool /*old_is_enabled*/,
+               bool /*new_is_enabled*/) { ++(*count); },
+            base::Unretained(&post_callbacks)));
+    scoped_feature_list.InitWithFeatureList(std::move(feature_list));
+  }
+
+  HistogramTester histogram_tester;
+  auto pass_key = []() {
+    return variations::ChildProcessFieldTrialSyncer::CreatePassKeyForTesting();
+  };
+
+  // Failure paths (unregistered feature and command-line overridden feature)
+  // return std::nullopt without recording browser-only histograms.
+  EXPECT_FALSE(FeatureList::GetInstance()
+                   ->PrepareRuntimeMutableFeatureStateUpdate(
+                       pass_key(), override_info_1.get(), "UnknownFeature",
+                       FeatureList::OVERRIDE_DISABLE_FEATURE,
+                       /*run_callbacks=*/true)
+                   .has_value());
+  EXPECT_FALSE(FeatureList::GetInstance()
+                   ->PrepareRuntimeMutableFeatureStateUpdate(
+                       pass_key(), override_info_1.get(),
+                       kFeatureOffByDefaultName,
+                       FeatureList::OVERRIDE_DISABLE_FEATURE,
+                       /*run_callbacks=*/true)
+                   .has_value());
+
+  // `run_callbacks = false` updates feature state while suppressing callbacks
+  // and skipping browser-only histograms.
+  auto startup_update =
+      FeatureList::GetInstance()->PrepareRuntimeMutableFeatureStateUpdate(
+          pass_key(), override_info_1.get(), kRuntimeMutableFeature.name,
+          FeatureList::OVERRIDE_DISABLE_FEATURE, /*run_callbacks=*/false);
+  ASSERT_TRUE(startup_update.has_value());
+  startup_update->RunPreMutationCallback();
+  startup_update->UpdateState();
+  startup_update->RunPostMutationCallback();
+  EXPECT_FALSE(FeatureList::IsEnabled(kRuntimeMutableFeature));
+  EXPECT_EQ(pre_callbacks, 0);
+  EXPECT_EQ(post_callbacks, 0);
+
+  // `skip_if_unchanged = true` returns std::nullopt when both `override_info`
+  // and `override_state` are unchanged.
+  EXPECT_FALSE(FeatureList::GetInstance()
+                   ->PrepareRuntimeMutableFeatureStateUpdate(
+                       pass_key(), override_info_1.get(),
+                       kRuntimeMutableFeature.name,
+                       FeatureList::OVERRIDE_DISABLE_FEATURE,
+                       /*run_callbacks=*/true)
+                   .has_value());
+
+  // Changing `override_info` or `override_state` prepares an update and runs
+  // callbacks when `run_callbacks = true`, still without recording histograms.
+  auto state_update =
+      FeatureList::GetInstance()->PrepareRuntimeMutableFeatureStateUpdate(
+          pass_key(), override_info_1.get(), kRuntimeMutableFeature.name,
+          FeatureList::OVERRIDE_ENABLE_FEATURE, /*run_callbacks=*/true);
+  ASSERT_TRUE(state_update.has_value());
+  state_update->RunPreMutationCallback();
+  state_update->UpdateState();
+  state_update->RunPostMutationCallback();
+  EXPECT_TRUE(FeatureList::IsEnabled(kRuntimeMutableFeature));
+  EXPECT_EQ(pre_callbacks, 1);
+  EXPECT_EQ(post_callbacks, 1);
+
+  auto info_update =
+      FeatureList::GetInstance()->PrepareRuntimeMutableFeatureStateUpdate(
+          pass_key(), override_info_2.get(), kRuntimeMutableFeature.name,
+          FeatureList::OVERRIDE_ENABLE_FEATURE, /*run_callbacks=*/true);
+  ASSERT_TRUE(info_update.has_value());
+  info_update->RunPreMutationCallback();
+  info_update->UpdateState();
+  info_update->RunPostMutationCallback();
+  EXPECT_EQ(pre_callbacks, 2);
+  EXPECT_EQ(post_callbacks, 2);
+
+  histogram_tester.ExpectTotalCount("Variations.RuntimeMutability.Result", 0);
+  histogram_tester.ExpectTotalCount(
+      "Variations.RuntimeMutability.Error.FeatureName", 0);
+}
 
 }  // namespace base

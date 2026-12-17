@@ -22,6 +22,8 @@
 #include "base/functional/callback_helpers.h"
 #include "base/memory/page_size.h"
 #include "base/memory/raw_ptr.h"
+#include "base/rand_util.h"
+#include "base/run_loop.h"
 #include "base/strings/strcat.h"
 #include "base/task/thread_pool.h"
 #include "base/test/metrics/histogram_tester.h"
@@ -221,6 +223,39 @@ class PreFreezeSelfCompactionTest : public testing::Test {
   void GetMappedMemoryRegions(
       std::vector<debug::MappedMemoryRegion>* regions) const {
     *regions = mapped_regions_;
+  }
+
+  // 25 absolute + 20 diff smaps_rollup histograms + 2 timing histograms.
+  static constexpr size_t kExpectedCompactionMetricCount = 47u;
+
+  void RunCompactionToCompletion(
+      std::unique_ptr<SelfCompactionManager::CompactionState> state,
+      base::TimeDelta* delayed_elapsed = nullptr) {
+    std::array<void*, 5> addrs;
+    for (size_t i = 1; i < 5; ++i) {
+      addrs[i] = Map(i * base::GetPageSize());
+      ASSERT_NE(addrs[i], MAP_FAILED);
+    }
+    GetMappedMemoryRegions(&state->regions_);
+    ASSERT_EQ(state->regions_.size(), 4u);
+
+    SelfCompactionManager::Instance().StartCompaction(std::move(state));
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(task_environment_.GetPendingMainThreadTaskCount(), 1u);
+      task_environment_.FastForwardBy(
+          task_environment_.NextMainThreadPendingTaskDelay());
+    }
+    EXPECT_EQ(task_environment_.GetPendingMainThreadTaskCount(), 0u);
+
+    const base::TimeTicks finished_at = task_environment_.NowTicks();
+    task_environment_.FastForwardUntilNoTasksRemain();
+    if (delayed_elapsed) {
+      *delayed_elapsed = task_environment_.NowTicks() - finished_at;
+    }
+
+    for (size_t i = 1; i < 5; ++i) {
+      Unmap(addrs[i], i * base::GetPageSize());
+    }
   }
 
   test::TaskEnvironment task_environment_{
@@ -1122,6 +1157,7 @@ TEST_F(PreFreezeSelfCompactionTest, NotCanceled) {
     ASSERT_NE(addrs[i], MAP_FAILED);
   }
 
+  base::MetricsSubSampler::ScopedAlwaysSampleForTesting always_sample;
   base::HistogramTester histograms;
 
   const auto triggered_at = base::TimeTicks::Now();
@@ -1217,6 +1253,39 @@ TEST_P(PreFreezeSelfCompactionTestWithParam, OnStartSelfCompactionCallback) {
   SelfCompactionManager::SetOnStartSelfCompactionCallback(base::NullCallback());
 }
 
+TEST_P(PreFreezeSelfCompactionTestWithParam, SubsampleMetricsSkipped) {
+  if (!CompactionIsSupported()) {
+    GTEST_SKIP() << "No kernel support";
+  }
+  base::MetricsSubSampler::ScopedNeverSampleForTesting never_sample;
+  std::unique_ptr<SelfCompactionManager::CompactionState> state =
+      GetState(base::TimeTicks::Now());
+  base::TimeDelta delayed_elapsed;
+
+  RunCompactionToCompletion(std::move(state), &delayed_elapsed);
+
+  EXPECT_EQ(delayed_elapsed, base::TimeDelta());
+  EXPECT_EQ(histograms_.GetTotalCountsForPrefix(GetMetricName("")).size(), 2u);
+  ExpectTotalCount("SelfCompactionTime", 1);
+  ExpectTotalCount("TimeSinceLastCancel", 1);
+}
+
+TEST_P(PreFreezeSelfCompactionTestWithParam, SubsampleMetricsSampled) {
+  if (!CompactionIsSupported()) {
+    GTEST_SKIP() << "No kernel support";
+  }
+  base::MetricsSubSampler::ScopedAlwaysSampleForTesting always_sample;
+  std::unique_ptr<SelfCompactionManager::CompactionState> state =
+      GetState(base::TimeTicks::Now());
+  base::TimeDelta delayed_elapsed;
+
+  RunCompactionToCompletion(std::move(state), &delayed_elapsed);
+
+  EXPECT_EQ(delayed_elapsed, base::Seconds(60));
+  EXPECT_EQ(histograms_.GetTotalCountsForPrefix(GetMetricName("")).size(),
+            kExpectedCompactionMetricCount);
+}
+
 TEST_F(PreFreezeBackgroundMemoryTrimmerTest,
        GetAndUpdatePreFrozenState_Initial) {
   EXPECT_FALSE(PreFreezeBackgroundMemoryTrimmer::GetAndUpdatePreFrozenState());
@@ -1279,6 +1348,69 @@ TEST_F(PreFreezeBackgroundMemoryTrimmerTest,
   // process remains pre-frozen because a new pre-freeze event occurred
   // during the check.
   EXPECT_TRUE(PreFreezeBackgroundMemoryTrimmer::GetAndUpdatePreFrozenState());
+}
+
+TEST_F(PreFreezeBackgroundMemoryTrimmerTest,
+       OnPreFreezeInChildProcessFeatureDisabled) {
+  test::ScopedFeatureList scoped_feature_list;
+  scoped_feature_list.InitAndDisableFeature(kPreFreezeInChildProcesses);
+
+  PreFreezeBackgroundMemoryTrimmer::PostDelayedBackgroundTask(
+      SingleThreadTaskRunner::GetCurrentDefault(), FROM_HERE,
+      base::BindOnce(&IncGlobalCounter), base::Seconds(60));
+
+  ASSERT_EQ(pending_task_count(), 1u);
+
+  PreFreezeBackgroundMemoryTrimmer::OnPreFreezeInChildProcess();
+
+  EXPECT_EQ(pending_task_count(), 1u);
+  EXPECT_EQ(s_counter, 0);
+
+  // Fast-forward so the delayed task runs before TearDown() clears
+  // `background_tasks_` (destroying an uncancelled `DelayedTaskHandle` hits a
+  // DCHECK).
+  task_environment_.FastForwardBy(base::Seconds(60));
+
+  EXPECT_EQ(pending_task_count(), 0u);
+  EXPECT_EQ(s_counter, 1);
+}
+
+TEST_F(PreFreezeBackgroundMemoryTrimmerTest,
+       OnPreFreezeInChildProcessFeatureEnabled) {
+  test::ScopedFeatureList scoped_feature_list(kPreFreezeInChildProcesses);
+
+  PreFreezeBackgroundMemoryTrimmer::PostDelayedBackgroundTask(
+      SingleThreadTaskRunner::GetCurrentDefault(), FROM_HERE,
+      base::BindOnce(&IncGlobalCounter), base::Seconds(60));
+
+  ASSERT_EQ(pending_task_count(), 1u);
+
+  PreFreezeBackgroundMemoryTrimmer::OnPreFreezeInChildProcess();
+
+  ASSERT_EQ(pending_task_count(), 0u);
+  EXPECT_EQ(s_counter, 1);
+}
+
+TEST_F(PreFreezeBackgroundMemoryTrimmerTest,
+       OnPreFreezeInChildProcessFromAnotherThread) {
+  test::ScopedFeatureList scoped_feature_list(kPreFreezeInChildProcesses);
+
+  base::RunLoop run_loop;
+  PreFreezeBackgroundMemoryTrimmer::PostDelayedBackgroundTask(
+      SingleThreadTaskRunner::GetCurrentDefault(), FROM_HERE,
+      base::BindOnce(&IncGlobalCounter).Then(run_loop.QuitClosure()),
+      base::Seconds(60));
+
+  ASSERT_EQ(pending_task_count(), 1u);
+
+  base::ThreadPool::PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          &PreFreezeBackgroundMemoryTrimmer::OnPreFreezeInChildProcess));
+  run_loop.Run();
+
+  ASSERT_EQ(pending_task_count(), 0u);
+  EXPECT_EQ(s_counter, 1);
 }
 
 }  // namespace base::android

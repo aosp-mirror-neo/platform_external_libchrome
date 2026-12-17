@@ -171,9 +171,6 @@ BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(BucketDistributionMode,
 
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocUseDenserDistribution);
 
-BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocMemoryReclaimer);
-BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(TimeDelta,
-                                       kPartitionAllocMemoryReclaimerInterval);
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocAdaptiveMemoryReclaimInterval);
 BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(
     TimeDelta,
@@ -205,6 +202,11 @@ BASE_EXPORT BASE_DECLARE_FEATURE_PARAM(
     int,
     kPartitionAllocBackgroundEmptySlotSpanRingSize);
 
+// Returns true when partitions should adjust empty slot span ring sizes on
+// foreground/background transitions. On Android, requires a 64-bit process on
+// an 8GB+ device before consulting `kPartitionAllocAdjustSizeWhenInForeground`.
+BASE_EXPORT bool ShouldAdjustPartitionAllocSizeWhenInForeground();
+
 #if PA_BUILDFLAG(ENABLE_PARTITION_LOCK_PRIORITY_INHERITANCE)
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocUsePriorityInheritanceLocks);
 #endif  // PA_BUILDFLAG(ENABLE_PARTITION_LOCK_PRIORITY_INHERITANCE)
@@ -215,6 +217,12 @@ BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocMemoryPressureMonitor);
 // Kill switch for capturing a one-shot DumpWithoutCrashing() report when a
 // BackupRefPtr slot's refcount reaches a high threshold.
 BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocDumpOnHighBrpRefCount);
+
+#if BUILDFLAG(IS_ANDROID)
+// Enables reading PartitionAlloc's per-thread TLS pointer directly from
+// Bionic's TLS_SLOT_APP in Chrome-owned processes (not WebView host processes).
+BASE_EXPORT BASE_DECLARE_FEATURE(kPartitionAllocAndroidFastTls);
+#endif  // BUILDFLAG(IS_ANDROID)
 
 }  // namespace base::features
 

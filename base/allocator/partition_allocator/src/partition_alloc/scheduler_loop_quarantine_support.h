@@ -17,6 +17,10 @@
 #include "partition_alloc/partition_alloc_base/memory/stack_allocated.h"
 #include "partition_alloc/scheduler_loop_quarantine_impl.h"
 
+#if PA_BUILDFLAG(IS_POSIX)
+#include "partition_alloc/scheduler_loop_quarantine_hookable.h"
+#endif  // PA_BUILDFLAG(IS_POSIX)
+
 // Extra utilities for Scheduler-Loop Quarantine.
 // This is a separate header to avoid cyclic reference between "thread_cache.h"
 // and "scheduler_loop_quarantine.h".
@@ -53,11 +57,10 @@ class ScopedSchedulerLoopQuarantineTaskScope {
   PA_ALWAYS_INLINE static Branch* GetQuarantineBranch() {
     return Branch::Get();
   }
-  PA_ALWAYS_INLINE static bool IsInitialized() { return true; }
+  PA_ALWAYS_INLINE static bool IsInitialized() { return false; }
 
  public:
-  explicit ScopedSchedulerLoopQuarantineTaskScope(
-      QuarantineTaskType task_type = QuarantineTaskType::kNormal);
+  ScopedSchedulerLoopQuarantineTaskScope();
   ~ScopedSchedulerLoopQuarantineTaskScope();
 
   // Returns the entries that this scope's destructor will purge, or empty if
@@ -78,7 +81,6 @@ class ScopedSchedulerLoopQuarantineTaskScope {
   }
 
   bool active_ = false;
-  const QuarantineTaskType task_type_;
 };
 
 // static
@@ -88,17 +90,30 @@ PA_ALWAYS_INLINE bool ScopedSchedulerLoopQuarantineTaskScope<
   return internal::ThreadCache::IsInitialized();
 }
 
+#if PA_BUILDFLAG(IS_POSIX)
+// static
+template <>
+PA_ALWAYS_INLINE bool ScopedSchedulerLoopQuarantineTaskScope<
+    HookableSchedulerLoopQuarantineBranch<true>>::IsInitialized() {
+  return SchedulerLoopQuarantineBranchHooks::IsInstalled();
+}
+#endif  // PA_BUILDFLAG(IS_POSIX)
+
 template <typename Branch>
-PA_ALWAYS_INLINE ScopedSchedulerLoopQuarantineTaskScope<Branch>::
-    ScopedSchedulerLoopQuarantineTaskScope(QuarantineTaskType task_type)
-    : task_type_(task_type) {
+PA_ALWAYS_INLINE ScopedSchedulerLoopQuarantineTaskScope<
+    Branch>::ScopedSchedulerLoopQuarantineTaskScope() {
   active_ = IsInitialized();
   if (!active_) {
     return;
   }
   auto* branch = GetQuarantineBranch();
+  // TODO(crbug.com/597153267): Since HookableSchedulerLoopQuarantine allows
+  // `Get()` returns `nullptr`, the PA_CHECK() may fail.In the case, we will
+  // investigate the issue (suspect RawPtrAsanServiceV2's issues) and
+  // if it is not possible to fix the failure, we will replace it with
+  // `if (!branch) { return; }`.
   PA_CHECK(branch);
-  branch->OnTaskStart(task_type_);
+  branch->OnTaskStart();
 }
 
 template <typename Branch>
@@ -109,7 +124,7 @@ PA_ALWAYS_INLINE ScopedSchedulerLoopQuarantineTaskScope<
   }
   auto* branch = GetQuarantineBranch();
   PA_CHECK(branch);
-  branch->OnTaskFinish(task_type_);
+  branch->OnTaskFinish();
 }
 
 class PA_COMPONENT_EXPORT(PARTITION_ALLOC)
@@ -134,6 +149,13 @@ extern template class PA_EXPORT_TEMPLATE_DECLARE(
     PA_COMPONENT_EXPORT(PARTITION_ALLOC))
     ScopedSchedulerLoopQuarantineExclusion<
         internal::ThreadBoundSchedulerLoopQuarantineBranch>;
+
+#if PA_BUILDFLAG(IS_POSIX)
+extern template class PA_EXPORT_TEMPLATE_DECLARE(
+    PA_COMPONENT_EXPORT(PARTITION_ALLOC))
+    ScopedSchedulerLoopQuarantineExclusion<
+        HookableSchedulerLoopQuarantineBranch<true>>;
+#endif  // PA_BUILDFLAG(IS_POSIX)
 
 }  // namespace internal
 

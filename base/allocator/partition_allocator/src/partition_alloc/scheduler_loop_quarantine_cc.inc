@@ -28,7 +28,7 @@ using ScopedGuardIfNeeded =
 
 // When set to `true`, all the branches stop purging. It helps to reduce
 // shutdown hangs.
-// TODO(crbug.com/501144567): refactor SchedulerLoopQuarantineBranch not to
+// TODO(crbug.com/597153267): refactor SchedulerLoopQuarantineBranch not to
 // make `g_no_purge` copy per each TU.
 std::atomic_bool g_no_purge = false;
 
@@ -115,18 +115,14 @@ void SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
         std::min(config.purge_headroom_percent, kMaxPurgeHeadroomPercent));
   }
   bool old_pause_in_between_tasks = pause_in_between_tasks_;
-  bool old_exclude_non_ipc_tasks = exclude_non_ipc_tasks_;
-  bool old_purge_control_enabled = enable_task_controlled_purge_ ||
-                                   pause_in_between_tasks_ ||
-                                   exclude_non_ipc_tasks_;
+  bool old_purge_control_enabled =
+      enable_task_controlled_purge_ || pause_in_between_tasks_;
 
   enable_task_controlled_purge_ = config.enable_task_controlled_purge;
   pause_in_between_tasks_ = config.pause_in_between_tasks;
-  exclude_non_ipc_tasks_ = config.exclude_non_ipc_tasks;
 
-  bool new_purge_control_enabled = enable_task_controlled_purge_ ||
-                                   pause_in_between_tasks_ ||
-                                   exclude_non_ipc_tasks_;
+  bool new_purge_control_enabled =
+      enable_task_controlled_purge_ || pause_in_between_tasks_;
 
   if constexpr (kThreadBound) {
     if (task_nesting_depth_ > 0) {
@@ -137,14 +133,6 @@ void SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
       } else if (!new_purge_control_enabled && old_purge_control_enabled) {
         for (int i = 0; i < task_nesting_depth_; ++i) {
           AllowScanlessPurge();
-        }
-      }
-      if (!is_outermost_task_mojo_ipc_) {
-        if (exclude_non_ipc_tasks_ && !old_exclude_non_ipc_tasks) {
-          ++pause_quarantine_;
-        } else if (!exclude_non_ipc_tasks_ && old_exclude_non_ipc_tasks) {
-          PA_DCHECK(pause_quarantine_ > 0);
-          --pause_quarantine_;
         }
       }
     } else {
@@ -241,6 +229,12 @@ void SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
 #endif  // PA_BUILDFLAG(DCHECKS_ARE_ON)
   if (!IsActive()) [[unlikely]] {
     return Traits::AllocatorInterface::Free(allocator_root_, unit);
+  }
+  if constexpr (!Traits::kEnablePartitionRootChecks) {
+    // Note: Not to quarantine 0-byte memory regions.
+    if (unit.slot_size() == 0) {
+      return Traits::AllocatorInterface::Free(allocator_root_, unit);
+    }
   }
   if (unit.slot_size() > BucketIndexLookup::kMaxBucketSize ||
       largest_bucket_index_ < unit.bucket_index()) [[unlikely]] {
@@ -429,12 +423,12 @@ SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
           // the release runs that re-enters `PurgeInternal()` finds neither
           // this entry nor its bytes.
           slots_.pop_back();
-          // TODO(crbug.com/501144567): Refactor the code and use the
+          // TODO(crbug.com/597153267): Refactor the code and use the
           // PA_PREFETCH_FOR_WRITE via AllocatorInterface.
           if constexpr (kFullPurge) {
             if (slots_.size() >= kPrefetchDistance) {
-              PA_PREFETCH_FOR_WRITE(slots_[slots_.size() - kPrefetchDistance]
-                                        .slot_start.ToObject());
+              PA_PREFETCH_FOR_WRITE(
+                  slots_[slots_.size() - kPrefetchDistance].ToObject());
             }
           }
           ++freed_count;
@@ -479,9 +473,8 @@ SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
                 queue);
       }
     } else {
-      dequarantine_loop
-          .template operator()<Traits::CacheFillPolicy::kClearOnOverflow>(
-              queue);
+      dequarantine_loop.template
+      operator()<Traits::CacheFillPolicy::kClearOnOverflow>(queue);
     }
   }
 
@@ -556,7 +549,6 @@ void SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
     DangerouslyDisablePurge() {
   g_no_purge.store(true, std::memory_order_relaxed);
 }
-
 
 // static
 template <bool thread_bound,

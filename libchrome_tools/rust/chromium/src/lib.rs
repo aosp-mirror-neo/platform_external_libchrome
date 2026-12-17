@@ -21,9 +21,17 @@ pub mod log_severity_bindgen {
     }
 }
 
+pub use safe_conversions;
+
 #[macro_export]
 macro_rules! import {
-    ("//base/logging:log_severity_bindgen" as $name:ident;) => {
+    () => {};
+    ("//base/logging:log_severity_bindgen" as $name:ident; $($rest:tt)*) => {
         use $crate::log_severity_bindgen as $name;
+        $crate::import!($($rest)*);
+    };
+    ("//base:safe_conversions"; $($rest:tt)*) => {
+        use $crate::safe_conversions;
+        $crate::import!($($rest)*);
     };
 }

@@ -513,7 +513,21 @@ void PersistentMemoryAllocator::CreateTrackingHistograms(
 }
 
 void PersistentMemoryAllocator::Flush(bool sync) {
-  FlushPartial(used(), sync);
+  const size_t used_bytes = used();
+  if (used_bytes > 0) {
+    FlushPartialRange(0, used_bytes, sync);
+  }
+}
+
+void PersistentMemoryAllocator::FlushBlock(Reference ref, bool sync) {
+  size_t alloc_size = 0;
+  const volatile BlockHeader* block =
+      GetBlock(ref, kTypeIdAny, /*size=*/0, /*queue_ok=*/false,
+               /*free_ok=*/false, &alloc_size);
+  if (!block) {
+    return;
+  }
+  FlushPartialRange(ref, sizeof(BlockHeader) + alloc_size, sync);
 }
 
 span<const uint8_t> PersistentMemoryAllocator::bytes() const {
@@ -522,7 +536,7 @@ span<const uint8_t> PersistentMemoryAllocator::bytes() const {
 
 void PersistentMemoryAllocator::SetMemoryState(uint8_t memory_state) {
   shared_meta()->memory_state.store(memory_state, std::memory_order_relaxed);
-  FlushPartial(sizeof(SharedMetadata), false);
+  FlushPartialRange(0, sizeof(SharedMetadata), false);
 }
 
 uint8_t PersistentMemoryAllocator::GetMemoryState() const {
@@ -853,7 +867,20 @@ void PersistentMemoryAllocator::MakeIterable(Reference ref) {
   // If so, tail will be automatically updated with a more recent value during
   // compare-exchange operations.
   uint32_t tail = shared_meta()->tailptr.load(std::memory_order_acquire);
-  for (;;) {
+  // Track a power-of-2 checkpoint (Brent's cycle detection) to catch static
+  // cycles in O(cycle_length) iterations, plus a lazy `max_records` cap to
+  // bound dynamic tampering.
+  uint32_t cycle_anchor = tail;
+  uint32_t cycle_power = 1;
+  uint32_t max_records = 0;
+  for (uint32_t iterations = 0;; ++iterations) {
+    // `ref` has not been linked into the queue yet, so `tailptr` pointing to
+    // it indicates corruption and would otherwise link `ref` to itself.
+    if (tail == ref) {
+      SetCorrupt();
+      return;
+    }
+
     // Acquire the current tail-pointer released by previous call to this
     // method and validate it.
     block = GetBlock(/*ref=*/tail, /*type_id=*/0, /*size=*/0, /*queue_ok=*/true,
@@ -882,14 +909,53 @@ void PersistentMemoryAllocator::MakeIterable(Reference ref) {
           tail, ref, std::memory_order_release, std::memory_order_relaxed);
       return;
     }
+
+    if (IsCorrupt()) {
+      return;
+    }
+
+    // Reject null or trivial self/pre-linked references before advancing
+    // `tailptr`, and bound total retries by the maximum number of blocks that
+    // could fit before `freeptr` (`used()`). `used()` must be read inside the
+    // retry path (after the acquire failure on `block->next`) so concurrent
+    // allocations made since loop entry are reflected.
+    if (next == kReferenceNull || next == tail || next == ref) {
+      SetCorrupt();
+      return;
+    }
+    if (iterations >= max_records) {
+      max_records = static_cast<uint32_t>(
+          used() / (sizeof(BlockHeader) + kAllocAlignment));
+      if (iterations >= max_records) {
+        SetCorrupt();
+        return;
+      }
+    }
+
     // In the unlikely case that a thread crashed or was killed between the
     // update of "next" and the update of "tailptr", it is necessary to
     // perform the operation that would have been done. There's no explicit
     // check for crash/kill which means that this operation may also happen
     // even when the other thread is in perfect working order which is what
     // necessitates the CompareAndSwap above.
-    shared_meta()->tailptr.compare_exchange_strong(
-        tail, next, std::memory_order_acq_rel, std::memory_order_acquire);
+    if (shared_meta()->tailptr.compare_exchange_strong(
+            tail, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      // `compare_exchange_strong` leaves `tail` unchanged on success; advance
+      // it to `next` so the next iteration does not redundantly retry the old
+      // tail and so `tail` strictly progresses on every iteration.
+      tail = next;
+    }
+
+    // In a valid append-only queue, `tail` advances strictly forward on every
+    // retry, so revisiting `cycle_anchor` proves a cycle or backward tampering.
+    if (tail == cycle_anchor) {
+      SetCorrupt();
+      return;
+    }
+    if (iterations + 1 == cycle_power) {
+      cycle_anchor = tail;
+      cycle_power *= 2;
+    }
   }
 }
 
@@ -1003,7 +1069,9 @@ PersistentMemoryAllocator::GetBlock(Reference ref,
   return block;
 }
 
-void PersistentMemoryAllocator::FlushPartial(size_t length, bool sync) {
+void PersistentMemoryAllocator::FlushPartialRange(size_t offset,
+                                                  size_t length,
+                                                  bool sync) {
   // Generally there is nothing to do as every write is done through volatile
   // memory with atomic instructions to guarantee consistency. This (virtual)
   // method exists so that derived classes can do special things, such as tell
@@ -1262,10 +1330,18 @@ void FilePersistentMemoryAllocator::Cache() {
   debug::Alias(&total);
 }
 
-void FilePersistentMemoryAllocator::FlushPartial(size_t length, bool sync) {
-  if (IsReadonly()) {
+void FilePersistentMemoryAllocator::FlushPartialRange(size_t offset,
+                                                      size_t length,
+                                                      bool sync) {
+#if BUILDFLAG(IS_FUCHSIA)
+  // Fuchsia's POSIX compatibility layer does not implement msync().
+  return;
+#else
+  if (IsReadonly() || length == 0) {
     return;
   }
+  DCHECK_LE(offset, size());
+  DCHECK_LE(length, size() - offset);
 
   std::optional<base::ScopedBlockingCall> scoped_blocking_call;
   if (sync) {
@@ -1275,7 +1351,8 @@ void FilePersistentMemoryAllocator::FlushPartial(size_t length, bool sync) {
 #if BUILDFLAG(IS_WIN)
   // Windows doesn't support asynchronous flush.
   scoped_blocking_call.emplace(FROM_HERE, base::BlockingType::MAY_BLOCK);
-  BOOL success = ::FlushViewOfFile(data(), length);
+  const span<const uint8_t> range = bytes().subspan(offset, length);
+  BOOL success = ::FlushViewOfFile(range.data(), range.size());
   DPCHECK(success);
   // FlushViewOfFile() writes modified pages only to the operating system's
   // file cache, not to physical storage. For synchronous flushes, commit the
@@ -1285,21 +1362,27 @@ void FilePersistentMemoryAllocator::FlushPartial(size_t length, bool sync) {
       base::FeatureList::IsEnabled(features::kFlushFileBuffersOnSyncFlush)) {
     ::FlushFileBuffers(mapped_file_->file().GetPlatformFile());
   }
-#elif BUILDFLAG(IS_FUCHSIA)
-  // Fuchsia's POSIX compatibility layer does not implement msync().
 #elif BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_POSIX)
+  // msync() requires the start address to be aligned to the OS page size.
+  // Round `offset` down and `offset + length` up to page boundaries, clamped
+  // to `size()`.
+  const size_t aligned_offset = bits::AlignDown(offset, vm_page_size_);
+  const size_t aligned_end =
+      std::min(bits::AlignUp(offset + length, vm_page_size_), size());
+  const span<uint8_t> range = mapped_file_->mutable_bytes().subspan(
+      aligned_offset, aligned_end - aligned_offset);
   // MS_INVALIDATE is omitted because it forces cached mapped pages to be
   // dropped, triggering unnecessary page faults and re-reads on subsequent
   // accesses. On POSIX and Apple platforms (Linux, ChromeOS, Android, macOS,
   // iOS), MAP_SHARED mappings operate directly on the kernel's unified page
   // cache, so other processes already observe writes without requiring cache
   // invalidation.
-  int result =
-      ::msync(const_cast<void*>(data()), length, sync ? MS_SYNC : MS_ASYNC);
+  int result = ::msync(range.data(), range.size(), sync ? MS_SYNC : MS_ASYNC);
   DPCHECK(result == 0);
 #else
 #error Unsupported OS.
 #endif
+#endif  // BUILDFLAG(IS_FUCHSIA)
 }
 
 //----- DelayedPersistentAllocation --------------------------------------------

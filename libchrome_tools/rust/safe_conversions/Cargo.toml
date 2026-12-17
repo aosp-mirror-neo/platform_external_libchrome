@@ -1,0 +1,7 @@
+[package]
+name = "safe_conversions"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "../../../base/numerics/safe_conversions.rs"

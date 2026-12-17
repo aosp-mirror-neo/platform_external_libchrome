@@ -2,3 +2,6 @@
 name = "chromium"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+safe_conversions = { path = "../safe_conversions" }

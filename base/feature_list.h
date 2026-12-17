@@ -25,14 +25,18 @@
 #include "base/functional/callback_forward.h"
 #include "base/gtest_prod_util.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ref.h"
 #include "base/metrics/field_trial_params.h"
-#include "base/sequence_checker.h"
+#include "base/sequence_checker_impl.h"
 #include "base/synchronization/lock.h"
+#include "base/thread_annotations.h"
 #include "base/types/pass_key.h"
 #include "build/build_config.h"
 
 namespace variations {
+class ChildProcessFieldTrialSyncer;
 class VariationsService;
+struct VariationsCommandLine;
 }  // namespace variations
 
 namespace metrics {
@@ -45,6 +49,9 @@ class FieldTrial;
 class FieldTrialList;
 class PersistentMemoryAllocator;
 class FeatureVisitor;
+
+template <typename Signature>
+class FunctionRef;
 
 class RuntimeFieldTrialInfo;
 
@@ -207,6 +214,9 @@ class BASE_EXPORT FeatureList {
   // CHECKs enforce that once pre-mutation callbacks are run, all phases are
   // called in order and complete before destruction. Destruction before
   // running pre-mutation callbacks (kInitial) is permitted.
+  //
+  // This class is not thread-safe; its methods must only be called on the main
+  // sequence.
   class BASE_EXPORT [[nodiscard]] RuntimeMutableFeatureUpdate {
    public:
     enum class Stage {
@@ -242,12 +252,17 @@ class BASE_EXPORT FeatureList {
    private:
     friend class FeatureList;
 
+    // `override_info` and `sequence_checker` must be non-null and outlive this
+    // `RuntimeMutableFeatureUpdate`.
     RuntimeMutableFeatureUpdate(
         internal::RuntimeMutableFeatureState& state_entry,
         RuntimeFieldTrialInfo* override_info,
         OverrideState override_state,
         bool old_is_enabled,
-        bool new_is_enabled);
+        bool new_is_enabled,
+        const SequenceCheckerImpl* sequence_checker,
+        bool log_metrics = true,
+        bool run_callbacks = true);
 
     raw_ptr<internal::RuntimeMutableFeatureState> state_entry_ = nullptr;
     base::raw_ptr<RuntimeFieldTrialInfo> override_info_;
@@ -255,7 +270,16 @@ class BASE_EXPORT FeatureList {
     // The effective enabled states of the feature before and after the update.
     bool old_is_enabled_;
     bool new_is_enabled_;
+    // Controls whether `UpdateState()` records browser-only runtime-mutability
+    // histograms; disabled for child processes to avoid histogram spam.
+    bool log_metrics_ = true;
+    // Controls whether `RunPreMutationCallback()` and
+    // `RunPostMutationCallback()` invoke registered callbacks; disabled during
+    // child-process startup hydration before
+    // `ChildProcessFieldTrialSyncer::Init()`.
+    bool run_callbacks_ = true;
     Stage stage_ = Stage::kInitial;
+    raw_ref<const SequenceCheckerImpl> sequence_checker_;
   };
 
   // Initializes feature overrides via command-line flags `--enable-features=`
@@ -295,7 +319,9 @@ class BASE_EXPORT FeatureList {
   // gated so general callers use `BASE_FEATURE_WITH_COUNTRY_RESTRICTIONS` or
   // `VariationsService` instead of branching on raw country strings. Valid
   // both before and after `FinalizeInitialization()`.
-  std::string_view GetVariationCountry(PassKey<test::ScopedFeatureList>) const;
+  std::string GetVariationCountry(
+      PassKey<test::ScopedFeatureList, variations::VariationsCommandLine>)
+      const;
 
   // Enables runtime mutability for the given `feature` and registers the given
   // callbacks to be invoked when the feature's state changes at runtime.
@@ -392,8 +418,32 @@ class BASE_EXPORT FeatureList {
       std::string_view feature_name,
       OverrideState override_state);
 
-  // Same as above, but for testing. Tests should generally not call this
-  // directly; use
+  // Child-process overload for `ChildProcessFieldTrialSyncer`. Unlike the
+  // `VariationsService` overload above, this omits browser-only runtime
+  // mutability histograms and returns `std::nullopt` when `override_info` and
+  // `override_state` are unchanged. `override_info` must be non-null and must
+  // outlive the returned `RuntimeMutableFeatureUpdate` and any reference
+  // retained in `FeatureList` (until rebound or `FeatureList` destruction).
+  // Pass `run_callbacks = false` during startup hydration before
+  // `ChildProcessFieldTrialSyncer::Init()`.
+  [[nodiscard]] std::optional<RuntimeMutableFeatureUpdate>
+  PrepareRuntimeMutableFeatureStateUpdate(
+      base::PassKey<variations::ChildProcessFieldTrialSyncer>,
+      RuntimeFieldTrialInfo* override_info,
+      std::string_view feature_name,
+      OverrideState override_state,
+      bool run_callbacks);
+
+  // Visits each registered runtime-mutable feature with an applied override,
+  // in linear time over registered runtime-mutable features. Call on the main
+  // sequence after initialization.
+  void ForEachRuntimeMutableFeatureOverride(
+      FunctionRef<void(std::string_view feature_name,
+                       const RuntimeFieldTrialInfo& override_info,
+                       OverrideState override_state)> visitor) const;
+
+  // Testing equivalent of `PrepareRuntimeMutableFeatureStateUpdate()`. Tests
+  // should generally not call this directly; use
   // `base::test::ScopedFeatureList::MutateRuntimeMutableFeatures()`, which runs
   // the same 3-phase sequence that the variations service does in production.
   // Direct calls are intended for `FeatureListTest` verifying the internal
@@ -764,12 +814,27 @@ class BASE_EXPORT FeatureList {
       bool activate_trial) const;
 
   // Common implementation for the PassKey-gated
-  // PrepareRuntimeMutableFeatureStateUpdate() overloads.
+  // `PrepareRuntimeMutableFeatureStateUpdate()` overloads.
+  // - `override_info`: Non-null runtime trial info to associate with the
+  //   feature (must outlive references held by the returned update and
+  //   `FeatureList`).
+  // - `feature_name`: Registered runtime-mutable feature name to update.
+  // - `override_state`: New override state to apply.
+  // - `log_metrics`: Records browser-only runtime-mutability histograms when
+  //   true; false for child processes to avoid histogram spam.
+  // - `run_callbacks`: Invokes pre- and post-mutation callbacks when true;
+  //   false during child-process startup hydration.
+  // - `skip_if_unchanged`: When true, returns `std::nullopt` without creating
+  //   an update if the feature already references `override_info` with
+  //   `override_state`.
   [[nodiscard]] std::optional<RuntimeMutableFeatureUpdate>
   PrepareRuntimeMutableFeatureStateUpdateImpl(
       RuntimeFieldTrialInfo* override_info,
       std::string_view feature_name,
-      OverrideState override_state);
+      OverrideState override_state,
+      bool log_metrics = true,
+      bool run_callbacks = true,
+      bool skip_if_unchanged = false);
 
   // Returns the non-runtime override state for the given |feature_name|,
   // without falling back to any default state associated with the feature.
@@ -839,6 +904,11 @@ class BASE_EXPORT FeatureList {
   // features in `allowed_feature_names_` can be checked.
   bool AllowFeatureAccess(const Feature& feature) const;
 
+  // Verifies that the current call is on the main sequence, crashing via CHECK
+  // (even in release builds) if violated.
+  void CheckCalledOnValidSequence() const
+      ASSERT_EXCLUSIVE_LOCK(sequence_checker_);
+
   // Map from feature name to an OverrideEntry struct for the feature, if it
   // exists. These overrides are logically const after initialization.
   base::flat_map<std::string, OverrideEntry> overrides_;
@@ -851,7 +921,10 @@ class BASE_EXPORT FeatureList {
   // The values are views into the keys of `overrides_`, which is safe because
   // `overrides_` is not modified once `initialized_` is true: all mutators
   // CHECK(!initialized_), and `overrides_size_when_indexed_` guards against the
-  // backing storage being reallocated.
+  // backing storage being reallocated. Because `BuildTrialToFeaturesIndex()`
+  // iterates `overrides_` (a `base::flat_map` ordered by `std::less<>`), each
+  // vector's entries are strictly sorted and unique under `std::less<>`, which
+  // `GetFeaturesAssociatedWithTrial()` relies on for `base::sorted_unique`.
   base::flat_map<std::string, std::vector<std::string_view>> trial_to_features_;
 
   // Size of `overrides_` when `trial_to_features_` was built. Used to CHECK
@@ -862,7 +935,7 @@ class BASE_EXPORT FeatureList {
   // Map from feature name to the state of the feature, if it is a runtime
   // mutable feature and has been enabled for runtime mutability.
   base::flat_map<std::string, internal::RuntimeMutableFeatureState>
-      runtime_mutable_overrides_ GUARDED_BY_CONTEXT(sequence_checker_);
+      runtime_mutable_overrides_ GUARDED_BY(sequence_checker_);
 
   // Locked map that keeps track of seen features, to ensure a single feature is
   // only defined once. This verification is only done in builds with DCHECKs
@@ -902,8 +975,10 @@ class BASE_EXPORT FeatureList {
   std::string variation_country_;
 
   // Sequence checker for the main thread/sequence, used to ensure that runtime
-  // mutable features are only accessed on the main thread.
-  SEQUENCE_CHECKER(sequence_checker_);
+  // mutable features are only accessed on the main sequence. Uses
+  // `SequenceCheckerImpl` directly so that sequence violations crash via CHECK
+  // even in release builds.
+  SequenceCheckerImpl sequence_checker_;
 };
 
 }  // namespace base
