@@ -631,10 +631,13 @@ other active `Station`s. See [New Windows and Tasks](best_practices.md#new-task)
 Transitions that recreate the current window's `Activity` (e.g. via
 `activity.recreate()`, night mode/theme change, or moving to a display of
 different density) use `Outcome#inRecreatedActivity()`, e.g.
-`station.recreateActivityTo().reach(Outcome.enter(destination).inRecreatedActivity())`.
+`page.recreateActivityTo().reach(WebPageStation.newBuilder().inRecreatedActivity())`.
 This waits for the origin `Activity` instance to be `DESTROYED` and a new
 `RESUMED` instance in the same task, keeps other windows' `Station`s active, and
 replaces the origin `Station` in-place in `TrafficControl`.
+
+Add `inDisplay(displayId)` to the `Outcome` to also require the destination
+`Activity` to be on that display.
 
 [`Outcome`]: https://source.chromium.org/search?q=symbol:org.chromium.base.test.transit.Outcome&ss=chromium
 

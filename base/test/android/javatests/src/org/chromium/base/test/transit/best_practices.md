@@ -187,11 +187,15 @@ Use `inNewTask().arriveAt(...)` instead of polling
   sets `activityElement.expectActivityDestroyed()`.
 * **Orientation changes**: use `station.rotateTo(Configuration.ORIENTATION_...)`
   instead of manual `setRequestedOrientation()` calls.
-* **Activity recreation**: use `Outcome#inRecreatedActivity()` instead of
+* **Activity recreation**: use `Outcome#inRecreatedActivity()` (or
+  `BasePageStation.Builder#inRecreatedActivity()`) instead of
   `ApplicationTestUtils.recreateActivity()` or `setActivity()` + `hopOnAt()`
   (which abandons active `Station`s in other windows). `BaseActivityTestRule`
   (and Public Transit test rules) automatically keep `getActivity()` synced
   when their `Activity` is recreated through Public Transit.
+* **Display moves**: add `Outcome#inDisplay(displayId)`. If the move recreates
+  the `Activity`, combine it with `inRecreatedActivity()`. When the `Station`
+  stays, wait for `station.onDisplay(displayId)` instead.
 
 Keep the number of concurrent windows a test leaves open as low as the scenario
 allows.
