@@ -20,12 +20,12 @@ namespace base::android {
 class BASE_EXPORT TokenAndroid {
  public:
   // Create a Java Token with the same value as `token`.
-  static jni_zero::ScopedJavaLocalRef<jobject> Create(JNIEnv* env,
-                                                      const base::Token& token);
+  static jni_zero::ScopedJavaLocalRef<JToken> Create(JNIEnv* env,
+                                                     const base::Token& token);
 
   // Creates a Token from `j_token`.
   static base::Token FromJavaToken(JNIEnv* env,
-                                   jni_zero::JavaRef<jobject> j_token);
+                                   jni_zero::JavaRef<JToken> j_token);
 
   TokenAndroid() = delete;
   TokenAndroid(const TokenAndroid&) = delete;
@@ -37,18 +37,16 @@ class BASE_EXPORT TokenAndroid {
 namespace jni_zero {
 
 template <>
-struct FromJniTrait<base::Token, ::org::chromium::base::JToken> {
-  static base::Token Convert(JNIEnv* env,
-                             JavaRef<::org::chromium::base::JToken> j_token) {
+struct FromJniTrait<base::Token, JToken> {
+  static base::Token Convert(JNIEnv* env, JavaRef<JToken> j_token) {
     return base::android::TokenAndroid::FromJavaToken(env, j_token);
   }
 };
 
 template <>
-struct ToJniTrait<::org::chromium::base::JToken, base::Token> {
-  static ScopedJavaLocalRef<::org::chromium::base::JToken> Convert(
-      JNIEnv* env,
-      const base::Token& token) {
+struct ToJniTrait<JToken, base::Token> {
+  static ScopedJavaLocalRef<JToken> Convert(JNIEnv* env,
+                                            const base::Token& token) {
     return base::android::TokenAndroid::Create(env, token);
   }
 };
