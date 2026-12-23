@@ -79,34 +79,30 @@ class JavaLocation {
 };
 
 void RunJavaTask(int32_t task_index) {
-  Java_TaskRunnerImpl_runTask(jni_zero::AttachCurrentThread(), task_index);
+  TaskRunnerImplJni::runTask(jni_zero::AttachCurrentThread(), task_index);
 }
 
 }  // namespace
 
-static int64_t JNI_TaskRunnerImpl_Init(JNIEnv* env,
-                                       int32_t task_runner_type,
+static int64_t JNI_TaskRunnerImpl_Init(int32_t task_runner_type,
                                        int32_t task_traits) {
   TaskRunnerAndroid* task_runner =
       TaskRunnerAndroid::Create(task_runner_type, task_traits).release();
   return reinterpret_cast<intptr_t>(task_runner);
 }
 
-TaskRunnerAndroid::TaskRunnerAndroid(scoped_refptr<TaskRunner> task_runner,
-                                     TaskRunnerType type)
-    : task_runner_(std::move(task_runner)), type_(type) {}
+TaskRunnerAndroid::TaskRunnerAndroid(scoped_refptr<TaskRunner> task_runner)
+    : task_runner_(std::move(task_runner)) {}
 
 TaskRunnerAndroid::~TaskRunnerAndroid() = default;
 
-void TaskRunnerAndroid::Destroy(JNIEnv* env) {
+void TaskRunnerAndroid::Destroy() {
   // This could happen on any thread.
   delete this;
 }
 
-void TaskRunnerAndroid::PostDelayedTask(JNIEnv* env,
-                                        int64_t delay,
-                                        int32_t task_index) {
-  // This could be run on any java thread, so we can't cache |env| in the
+void TaskRunnerAndroid::PostDelayedTask(int64_t delay, int32_t task_index) {
+  // This could be run on any java thread, so we can't cache a JNIEnv* in the
   // BindOnce because JNIEnv is thread specific.
   task_runner_->PostDelayedTask(
       FROM_HERE, base::BindOnce(&RunJavaTask, task_index), Milliseconds(delay));
@@ -189,8 +185,7 @@ std::unique_ptr<TaskRunnerAndroid> TaskRunnerAndroid::Create(
     task_runner = GetUiThreadTaskRunnerCallback().Run(
         static_cast<::TaskTraits>(j_task_traits));
   }
-  return std::make_unique<TaskRunnerAndroid>(
-      task_runner, static_cast<TaskRunnerType>(task_runner_type));
+  return std::make_unique<TaskRunnerAndroid>(std::move(task_runner));
 }
 
 // static

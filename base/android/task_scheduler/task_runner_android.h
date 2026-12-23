@@ -22,16 +22,16 @@ enum class TaskRunnerType { BASE, SEQUENCED, SINGLE_THREAD };
 // a C++ TaskRunner.
 class BASE_EXPORT TaskRunnerAndroid {
  public:
-  TaskRunnerAndroid(scoped_refptr<TaskRunner> task_runner, TaskRunnerType type);
+  explicit TaskRunnerAndroid(scoped_refptr<TaskRunner> task_runner);
 
   TaskRunnerAndroid(const TaskRunnerAndroid&) = delete;
   TaskRunnerAndroid& operator=(const TaskRunnerAndroid&) = delete;
 
   ~TaskRunnerAndroid();
 
-  void Destroy(JNIEnv* env);
+  void Destroy();
 
-  void PostDelayedTask(JNIEnv* env, int64_t delay, int32_t taskIndex);
+  void PostDelayedTask(int64_t delay, int32_t taskIndex);
 
   void PostDelayedTaskWithLocation(JNIEnv* env,
                                    int64_t delay,
@@ -39,8 +39,6 @@ class BASE_EXPORT TaskRunnerAndroid {
                                    jni_zero::JavaRef<jstring> fileName,
                                    jni_zero::JavaRef<jstring> functionName,
                                    int32_t lineNumber);
-
-  bool BelongsToCurrentThread(JNIEnv* env);
 
   static std::unique_ptr<TaskRunnerAndroid> Create(int32_t task_runner_type,
                                                    int32_t j_task_traits);
@@ -54,7 +52,6 @@ class BASE_EXPORT TaskRunnerAndroid {
 
  private:
   const scoped_refptr<TaskRunner> task_runner_;
-  const TaskRunnerType type_;
 };
 
 }  // namespace base
